@@ -3783,6 +3783,11 @@
 
             guruAuthUser = user || null;
             if (guruAuthUser) {
+                // Guru: lengkapi ringkasan tugas lama (sekali per sesi) agar siswa tidak perlu unduh soal.
+                if (!window.__metaTugasDisinkron) {
+                    window.__metaTugasDisinkron = true;
+                    setTimeout(() => { try { loadTeacherTasksForManagement().catch(() => {}); } catch (e) {} }, 1500);
+                }
                 if (sessionStorage.getItem('lmsGuruAuthRedirectPending') === 'true' ||
                     document.getElementById('modalLogin')?.style.display === 'flex') {
                     sessionStorage.removeItem('lmsGuruAuthRedirectPending');
@@ -3794,14 +3799,23 @@
         let dataTugas = {}, curSlot = "", curUser = "", curIdx = 0, curAns = [], timerInterval, sisaWaktu, rekapGlobal = [], currentSoalAcak = [];
         let submissionInProgress = false;
         let modeDurasiAktif = 'keseluruhan', durasiSoalUnitAktif = 'menit', deadlineKeseluruhan = 0, deadlineSoal = [], soalKedaluwarsa = [];
-        let dataTugasSources = { multi: {}, active: {}, tugas: {}, data: {} };
+        let dataTugasSources = { meta: {}, multi: {}, active: {}, tugas: {}, data: {} };
         let editIndexSiswa = -1;
 
         function refreshTugasState() {
             dataTugas = {};
-            ['multi', 'tugas', 'data', 'active'].forEach(source => {
+            ['meta', 'tugas', 'data', 'multi', 'active'].forEach(source => {
                 Object.keys(dataTugasSources[source] || {}).forEach(key => {
                     dataTugas[key] = dataTugasSources[source][key];
+                });
+            });
+            // Status terbaru (aktif/tutup/waktu) selalu dari ringkasan live, soal dari salinan lengkap bila sudah dimuat
+            Object.keys(dataTugasSources.meta || {}).forEach(key => {
+                const m = dataTugasSources.meta[key];
+                if (!m || !dataTugas[key] || dataTugas[key] === m) return;
+                dataTugas[key] = Object.assign({}, dataTugas[key], {
+                    judul: m.judul, aktif: m.aktif, tutup: m.tutup,
+                    activeAt: m.activeAt, expiredAt: m.expiredAt
                 });
             });
 
@@ -3815,14 +3829,120 @@
             }
         }
 
+        // ===== HEMAT DOWNLOAD FIREBASE =====
+        // Siswa hanya mengunduh ringkasan tugas (tanpa soal & gambar base64).
+        // Soal lengkap baru diambil saat siswa menekan "MULAI KERJAKAN".
+        let teacherArchivesLoaded = false;
+        let teacherArchivesPromise = null;
+        const soalTugasCache = new Map();
+        const soalTugasRequests = new Map();
+
+        function buatMetaTugas(t) {
+            t = t || {};
+            const meta = {
+                judul: t.judul || '',
+                durasi: t.durasi === undefined ? null : t.durasi,
+                durasiMode: t.durasiMode || 'keseluruhan',
+                durasiPerSoalUnit: t.durasiPerSoalUnit || null,
+                acakSoal: t.acakSoal === false ? false : true,
+                aktif: t.aktif === true,
+                tutup: t.tutup === true,
+                tanggalTerbit: t.tanggalTerbit || null,
+                activeAt: t.activeAt || '',
+                expiredAt: t.expiredAt || '',
+                jumlahSoal: Array.isArray(t.soal) ? t.soal.length : (t.jumlahSoal || 0)
+            };
+            if (Array.isArray(t.soal) && t.durasiMode === 'per_soal') {
+                meta.durasiSoal = t.soal.map(s => (s && s.durasi) || null);
+            } else if (t.durasiSoal) {
+                meta.durasiSoal = t.durasiSoal;
+            }
+            return meta;
+        }
+
+        function simpanMetaTugas(slot, t) {
+            return dbRef('tugas_meta/' + slot).set(buatMetaTugas(t))
+                .catch(error => console.error('Gagal memperbarui ringkasan tugas:', error));
+        }
+
+        function hapusMetaTugas(slot) {
+            return dbRef('tugas_meta/' + slot).remove()
+                .catch(error => console.error('Gagal menghapus ringkasan tugas:', error));
+        }
+
+        function muatSoalTugas(slot) {
+            const lokal = dataTugas[slot];
+            if (lokal && Array.isArray(lokal.soal) && lokal.soal.length) return Promise.resolve(lokal);
+            if (soalTugasCache.has(slot)) {
+                const cached = soalTugasCache.get(slot);
+                dataTugasSources.multi[slot] = cached;
+                dataTugas[slot] = cached;
+                return Promise.resolve(cached);
+            }
+            if (soalTugasRequests.has(slot)) return soalTugasRequests.get(slot);
+            const req = dbRef('tugas_multi/' + slot).once('value')
+                .then(snap => {
+                    const full = snap.val();
+                    if (!full) throw new Error('Data soal tidak ditemukan.');
+                    soalTugasCache.set(slot, full);
+                    dataTugasSources.multi[slot] = full;
+                    dataTugas[slot] = full;
+                    return full;
+                })
+                .finally(() => soalTugasRequests.delete(slot));
+            soalTugasRequests.set(slot, req);
+            return req;
+        }
+
+        // Arsip lama (node 'tugas' & 'data_tugas') hanya dibutuhkan guru, bukan siswa.
+        function loadTeacherArchives() {
+            if (teacherArchivesLoaded) return Promise.resolve();
+            if (teacherArchivesPromise) return teacherArchivesPromise;
+            teacherArchivesPromise = Promise.all([
+                dbRef('tugas').once('value').then(snap => { dataTugasSources.tugas = snap.val() || {}; }),
+                dbRef('data_tugas').once('value').then(snap => { dataTugasSources.data = snap.val() || {}; })
+            ]).then(() => {
+                teacherArchivesLoaded = true;
+                refreshTugasState();
+            }).catch(error => {
+                console.error('Gagal memuat arsip tugas:', error);
+            }).finally(() => {
+                teacherArchivesPromise = null;
+            });
+            return teacherArchivesPromise;
+        }
+
+        // Isi ringkasan untuk tugas lama yang belum punya (dijalankan otomatis oleh guru).
+        function sinkronkanMetaTugasGuru(multi) {
+            const updates = {};
+            const base = BASE_PATH || getCanonicalBasePath();
+            Object.keys(multi || {}).forEach(slot => {
+                const t = multi[slot];
+                if (!t) return;
+                const baru = buatMetaTugas(t);
+                const lama = dataTugasSources.meta[slot];
+                if (!lama || JSON.stringify(lama) !== JSON.stringify(baru)) {
+                    updates[`${base}/tugas_meta/${slot}`] = baru;
+                }
+            });
+            Object.keys(dataTugasSources.meta || {}).forEach(slot => {
+                if (!multi || !multi[slot]) updates[`${base}/tugas_meta/${slot}`] = null;
+            });
+            if (Object.keys(updates).length) {
+                db.ref().update(updates).catch(error => console.error('Gagal sinkron ringkasan tugas:', error));
+            }
+        }
+
         function loadTeacherTasksForManagement() {
             if (teacherTasksLoaded) return Promise.resolve();
             if (teacherTasksLoadPromise) return teacherTasksLoadPromise;
 
+            loadTeacherArchives();
             teacherTasksLoadPromise = dbRef('tugas_multi').once('value')
                 .then(snap => {
                     dataTugasSources.multi = snap.val() || {};
                     teacherTasksLoaded = true;
+                    sinkronkanMetaTugasGuru(dataTugasSources.multi);
                     refreshTugasState();
                 })
                 .finally(() => {
@@ -3925,7 +4045,9 @@
             rekapLoadErrorTitle = '';
             rekapTugasCache.clear();
             rekapTugasRequests.clear();
-            dataTugasSources = { multi: {}, active: {}, tugas: {}, data: {} };
+            dataTugasSources = { meta: {}, multi: {}, active: {}, tugas: {}, data: {} };
+            teacherArchivesLoaded = false;
+            teacherArchivesPromise = null;
             teacherTasksLoaded = false;
             teacherTasksLoadPromise = null;
             rekapFileCache.clear();
@@ -3986,13 +4108,23 @@
                 dataTugasSources[sourceKey] = val || {};
                 refreshTugasState();
             };
-            getRef('tugas_multi').orderByChild('aktif').equalTo(true).on('value', snap => mergeTugas(snap, 'active'));
-            getRef('tugas').once('value')
-                .then(snap => mergeTugas(snap, 'tugas'))
-                .catch(error => console.error('Gagal memuat arsip tugas:', error));
-            getRef('data_tugas').once('value')
-                .then(snap => mergeTugas(snap, 'data'))
-                .catch(error => console.error('Gagal memuat arsip data tugas:', error));
+            // Hanya ringkasan kecil (tugas_meta). Soal + gambar TIDAK ikut diunduh di sini.
+            const metaRef = getRef('tugas_meta');
+            activeFirebaseRefs.tugasMeta = metaRef;
+            let metaSudahAda = false;
+            metaRef.on('value', snap => {
+                if (snap.exists()) {
+                    metaSudahAda = true;
+                    mergeTugas(snap, 'meta');
+                    return;
+                }
+                // Cadangan satu kali untuk data lama yang ringkasannya belum dibuat guru.
+                if (metaSudahAda || activeFirebaseRefs.legacyFallbackDone) return;
+                activeFirebaseRefs.legacyFallbackDone = true;
+                getRef('tugas_multi').orderByChild('aktif').equalTo(true).once('value')
+                    .then(s => mergeTugas(s, 'active'))
+                    .catch(error => console.error('Gagal memuat tugas aktif:', error));
+            }, error => console.error('Gagal memuat ringkasan tugas:', error));
 
             const mergeRekap = (snap) => {
                 const val = snap.val();
@@ -4511,8 +4643,11 @@
              }).then(() => {
                  if (dataTugasSources.multi[slot]) {
                      Object.assign(dataTugasSources.multi[slot], { aktif: true, expiredAt: exp, activeAt: new Date().toISOString() });
-                     refreshTugasState();
                  }
+                 const tBaru = Object.assign({}, dataTugasSources.meta[slot] || {}, dataTugasSources.multi[slot] || {}, dataTugas[slot] || {}, { aktif: true, expiredAt: exp, activeAt: new Date().toISOString() });
+                 simpanMetaTugas(slot, tBaru);
+                 dataTugasSources.meta[slot] = buatMetaTugas(tBaru);
+                 refreshTugasState();
                  hideLoader();
                  openView('panelMenuTugas');
                  showAlert("Berhasil", "Tugas berhasil diterbitkan dan siap dikerjakan!", "🚀");
@@ -4523,6 +4658,9 @@
             if (!confirm("HAPUS PERMANEN tugas ini? Data nilai yang sudah masuk tidak akan terpengaruh.")) return;
             showLoader("Menghapus...");
             dbRef('tugas_multi/' + slot).remove().then(() => {
+                hapusMetaTugas(slot);
+                soalTugasCache.delete(slot);
+                delete dataTugasSources.meta[slot];
                 delete dataTugas[slot];
                 delete dataTugasSources.multi[slot];
                 delete dataTugasSources.active[slot];
@@ -4539,6 +4677,8 @@
                 if (dataTugasSources.multi[slot]) {
                     Object.assign(dataTugasSources.multi[slot], { tutup: true, aktif: false });
                 }
+                dbRef('tugas_meta/' + slot).update({ tutup: true, aktif: false }).catch(e => console.error(e));
+                if (dataTugasSources.meta[slot]) Object.assign(dataTugasSources.meta[slot], { tutup: true, aktif: false });
                 delete dataTugasSources.active[slot];
                 refreshTugasState();
                 hideLoader();
@@ -5041,7 +5181,18 @@
 
 
 
-        function bukaBuatTugas(slot) {
+        function bukaBuatTugas(slot, sudahDimuat) {
+            if (slot !== 'baru' && !sudahDimuat && dataTugas[slot] && !Array.isArray(dataTugas[slot].soal)) {
+                showLoader("Memuat soal...");
+                muatSoalTugas(slot)
+                    .then(() => { hideLoader(); bukaBuatTugas(slot, true); })
+                    .catch(error => {
+                        console.error('Gagal memuat soal:', error);
+                        hideLoader();
+                        showAlert("Gagal Memuat Soal", "Soal gagal dimuat. Periksa koneksi internet lalu coba lagi.", "❌");
+                    });
+                return;
+            }
             if (slot === 'baru') {
                 curSlot = 'tugas_' + Date.now();
                 document.getElementById('labelTugas').innerText = "BUAT TUGAS BARU";
@@ -5353,6 +5504,9 @@
             dbRef('tugas_multi/' + curSlot).set(payload).then(() => {
                 dataTugasSources.multi[curSlot] = payload;
                 dataTugas[curSlot] = payload;
+                soalTugasCache.delete(curSlot);
+                dataTugasSources.meta[curSlot] = buatMetaTugas(payload);
+                simpanMetaTugas(curSlot, payload);
                 updateDashboardTugas();
                 hideLoader();
                 showAlert("Berhasil Disimpan", "Tugas '" + jdl + "' telah berhasil disimpan sebagai Draft. Silakan terbitkan di menu Kelola Tugas.");
@@ -5507,6 +5661,18 @@
         }
 
         async function mulaiKerja(slot) {
+            if (!dataTugas[slot]) return;
+            if (!Array.isArray(dataTugas[slot].soal)) {
+                showLoader("Memuat soal...");
+                try {
+                    await muatSoalTugas(slot);
+                } catch (error) {
+                    console.error('Gagal memuat soal:', error);
+                    hideLoader();
+                    return showAlert("Gagal Memuat Soal", "Soal gagal dimuat. Periksa koneksi internet lalu coba lagi.", "❌");
+                }
+                hideLoader();
+            }
             const t = dataTugas[slot];
             if (!t || !Array.isArray(t.soal) || t.soal.length === 0) {
                 return showAlert("Tugas Kosong", "Tugas ini belum memiliki soal.", "⚠️");
@@ -6003,6 +6169,10 @@
         function nonaktifkanTugas(slot) {
             if (confirm("Nonaktifkan tugas ini?")) {
                 dbRef('tugas_multi/' + slot).update({ aktif: false }).then(() => {
+                    dbRef('tugas_meta/' + slot).update({ aktif: false }).catch(e => console.error(e));
+                    if (dataTugasSources.meta[slot]) dataTugasSources.meta[slot].aktif = false;
+                    if (dataTugasSources.multi[slot]) dataTugasSources.multi[slot].aktif = false;
+                    refreshTugasState();
                     showAlert("Berhasil", "Tugas telah dinonaktifkan.", "🗑️");
                 });
             }
@@ -6077,6 +6247,7 @@
 
             // Reset Rekap selection when opening the panel
             if (id === 'panelRekap') {
+                loadTeacherArchives();
                 updateFilterRekap();
                 const selectedTask = getSelectedRekapJudul();
                 if (selectedTask) {
@@ -6390,6 +6561,7 @@
                 const updates = {};
                 if (slotDitemukan) {
                     updates[`${BASE_PATH}/tugas_multi/${slotDitemukan}`] = null;
+                    updates[`${BASE_PATH}/tugas_meta/${slotDitemukan}`] = null;
                 }
 
                 dbRef('rekap_v2').orderByChild('materi').equalTo(filter).once('value').then(snap => {
@@ -6406,6 +6578,7 @@
                     rekapGlobal = rekapGlobal.filter(r => normalizedJudulRekap(r.materi) !== normalizedFilter);
                     rekapTugasCache.delete(normalizedFilter);
                     rekapLoadedTitle = '';
+                    if (slotDitemukan) { delete dataTugasSources.meta[slotDitemukan]; delete dataTugasSources.multi[slotDitemukan]; soalTugasCache.delete(slotDitemukan); }
                     if (slotDitemukan && dataTugas[slotDitemukan]) {
                         delete dataTugas[slotDitemukan];
                         updateDashboardTugas();
@@ -6693,6 +6866,10 @@
                 }
             });
 
+            if (t && !Array.isArray(t.soal)) {
+                const slotCetak = Object.keys(dataTugas).find(k => dataTugas[k] === t);
+                try { if (slotCetak) t = await muatSoalTugas(slotCetak); } catch (e) { console.error(e); }
+            }
             if (!t || !t.soal || t.soal.length === 0) return showAlert("Gagal", "Soal tidak ditemukan untuk materi ini.", "❌");
 
             showLoader("Mempersiapkan PDF Soal...");
