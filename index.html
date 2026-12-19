@@ -5331,16 +5331,20 @@
                 openView('panelGuru');
             } catch (error) {
                 console.error('Login email guru gagal:', error);
-                const messages = {
-                    'auth/invalid-email': 'Format email tidak valid.',
-                    'auth/user-disabled': 'Akun guru dinonaktifkan.',
-                    'auth/user-not-found': 'Akun belum terdaftar di Firebase Authentication.',
-                    'auth/wrong-password': 'Kata sandi salah.',
-                    'auth/invalid-credential': 'Email atau kata sandi salah.',
-                    'auth/too-many-requests': 'Terlalu banyak percobaan. Coba lagi nanti.',
-                    'auth/operation-not-allowed': 'Login email/password belum diaktifkan di Firebase Authentication.'
-                };
-                showAlert('Login Gagal', messages[error.code] || error.message || 'Tidak dapat memverifikasi akun guru.', '❌');
+                const passwordSalah = ['auth/wrong-password', 'auth/invalid-credential', 'auth/user-not-found', 'auth/invalid-login-credentials'].includes(error.code)
+                    || /INVALID_LOGIN_CREDENTIALS|INVALID_PASSWORD/i.test(String(error.message || ''));
+                if (passwordSalah) {
+                    showAlert('Password Salah', 'Password salah.', '❌');
+                } else {
+                    const messages = {
+                        'auth/invalid-email': 'Format email tidak valid.',
+                        'auth/user-disabled': 'Akun guru dinonaktifkan.',
+                        'auth/too-many-requests': 'Terlalu banyak percobaan. Coba lagi nanti.',
+                        'auth/network-request-failed': 'Koneksi internet bermasalah.',
+                        'auth/operation-not-allowed': 'Login email/password belum diaktifkan di Firebase Authentication.'
+                    };
+                    showAlert('Login Gagal', messages[error.code] || 'Tidak dapat masuk. Coba lagi.', '❌');
+                }
             } finally {
                 hideLoader();
             }
@@ -6092,14 +6096,7 @@
                 });
                 await db.ref().update(updates);
 
-                if (storage) {
-                    for (const folder of ['rekap', 'rekap_files', 'rekapitulasi']) {
-                        try { await deleteStorageFolder(storage.ref(folder)); } catch (error) {
-                            if (!['storage/object-not-found', 'storage/unauthorized'].includes(error.code)) throw error;
-                        }
-                    }
-                }
-
+                // Nilai di database sudah terhapus: segarkan tampilan SEKARANG, sebelum membersihkan file PDF.
                 rekapGlobal = [];
                 hapusCacheRekap();
                 rekapLoaded = false;
@@ -6109,8 +6106,27 @@
                 if (curUser && document.getElementById('panelPilihTugas')?.style.display === 'block') {
                     updateProgressTugasSiswa(curUser);
                 }
+
+                // Membersihkan file PDF di Firebase Storage. Kegagalan di sini TIDAK membatalkan reset
+                // (mis. folder belum ada / Storage belum aktif -> error 404).
+                const folderGagal = [];
+                if (storage) {
+                    for (const folder of ['rekap-pdf', 'rekap', 'rekap_files', 'rekapitulasi']) {
+                        try { await deleteStorageFolder(storage.ref(folder)); } catch (error) {
+                            if (error.code !== 'storage/object-not-found') {
+                                console.warn('Folder Storage tidak dapat dibersihkan:', folder, error);
+                                folderGagal.push(folder);
+                            }
+                        }
+                    }
+                }
+
                 hideLoader();
-                showAlert('Berhasil', 'Semua daftar nilai dan penyimpanan rekap telah dihapus.', '✅');
+                if (folderGagal.length) {
+                    showAlert('Nilai Berhasil Direset', 'Semua nilai sudah terhapus. File PDF di penyimpanan tidak dapat dibersihkan otomatis (folder: ' + folderGagal.join(', ') + '). Ini tidak memengaruhi nilai dan bisa diabaikan.', '✅');
+                } else {
+                    showAlert('Berhasil', 'Semua daftar nilai dan penyimpanan rekap telah dihapus.', '✅');
+                }
             } catch (error) {
                 hideLoader();
                 console.error('Reset daftar nilai gagal:', error);
