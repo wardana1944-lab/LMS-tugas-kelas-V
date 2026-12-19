@@ -3608,7 +3608,7 @@
 
                 <div style="display:flex;justify-content:flex-end;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
                     <button type="button" class="btn" style="border-color:var(--ef-cyan);color:var(--ef-cyan);background:rgba(0,240,255,.08);" onclick="migrasiPdfRekapLama()">RINGANKAN DATA LAMA</button>
-                    <button type="button" class="btn" style="border-color:var(--ef-magenta);color:var(--ef-magenta);background:rgba(255,0,122,.09);" onclick="resetSemuaDaftarNilai()">RESET SEMUA DAFTAR NILAI</button>
+                    <button type="button" class="btn" style="border-color:var(--ef-magenta);color:var(--ef-magenta);background:rgba(255,0,122,.09);" onclick="resetSemuaDaftarNilai()">RESET SEMUA TUGAS &amp; NILAI</button>
                 </div>
 
                 <div style="overflow:auto; max-height:68vh; border-radius:16px; border:1px solid var(--ef-glass-border); background:rgba(0,0,0,.22);">
@@ -6066,7 +6066,12 @@
             updates[`${BASE_PATH}/rekap_v2`] = null;
             updates[`${BASE_PATH}/rekap_ringkas`] = null;
             updates[`${BASE_PATH}/rekap_files`] = null;
+            updates[`${BASE_PATH}/tugas`] = null;
+            updates[`${BASE_PATH}/data_tugas`] = null;
             db.ref().update(updates).then(() => {
+                window.__selectedRekapJudul = '';
+                teacherArchivesLoaded = false;
+                teacherTasksLoaded = false;
                 dataTugas = {};
                 dataTugasSources = { meta:{}, multi:{}, active:{}, tugas:{}, data:{} };
                 rekapGlobal = [];
@@ -6086,22 +6091,31 @@
         }
 
         async function resetSemuaDaftarNilai() {
-            if (!confirm('Hapus semua daftar nilai dan file penyimpanan nilai secara permanen? Tindakan ini tidak dapat dibatalkan.')) return;
-            showLoader('Mereset semua daftar nilai...');
+            if (!confirm('Reset SEMUA tugas dan nilai?\n\nSemua tugas (termasuk arsip), daftar nilai siswa, dan file PDF akan dihapus permanen sehingga tabel menjadi kosong. Tindakan ini tidak dapat dibatalkan.')) return;
+            showLoader('Mereset semua tugas dan nilai...');
             try {
                 const basePath = BASE_PATH || getCanonicalBasePath();
                 const updates = {};
-                [`${basePath}/rekap_v2`, `${basePath}/rekap_ringkas`, `${basePath}/rekap_files`, `${basePath}/rekapitulasi`, `${basePath}/rekap`].forEach(path => {
+                [`${basePath}/rekap_v2`, `${basePath}/rekap_ringkas`, `${basePath}/rekap_files`, `${basePath}/rekapitulasi`, `${basePath}/rekap`,
+                 `${basePath}/tugas_multi`, `${basePath}/tugas_meta`, `${basePath}/tugas`, `${basePath}/data_tugas`].forEach(path => {
                     updates[path] = null;
                 });
                 await db.ref().update(updates);
 
-                // Nilai di database sudah terhapus: segarkan tampilan SEKARANG, sebelum membersihkan file PDF.
+                // Data di database sudah terhapus: segarkan tampilan SEKARANG, sebelum membersihkan file PDF.
+                dataTugas = {};
+                dataTugasSources = { meta:{}, multi:{}, active:{}, tugas:{}, data:{} };
+                teacherArchivesLoaded = false;
+                teacherTasksLoaded = false;
+                window.__selectedRekapJudul = '';
                 rekapGlobal = [];
                 hapusCacheRekap();
                 rekapLoaded = false;
                 rekapLoadedTitle = '';
                 rekapTugasCache.clear();
+                updateDashboardTugas();
+                if (typeof updateGuruProgress === 'function') updateGuruProgress();
+                updateFilterRekap();
                 renderRekapSemua();
                 if (curUser && document.getElementById('panelPilihTugas')?.style.display === 'block') {
                     updateProgressTugasSiswa(curUser);
@@ -6123,9 +6137,9 @@
 
                 hideLoader();
                 if (folderGagal.length) {
-                    showAlert('Nilai Berhasil Direset', 'Semua nilai sudah terhapus. File PDF di penyimpanan tidak dapat dibersihkan otomatis (folder: ' + folderGagal.join(', ') + '). Ini tidak memengaruhi nilai dan bisa diabaikan.', '✅');
+                    showAlert('Reset Berhasil', 'Semua tugas dan nilai sudah terhapus. File PDF di penyimpanan tidak dapat dibersihkan otomatis (folder: ' + folderGagal.join(', ') + '). Ini tidak memengaruhi nilai dan bisa diabaikan.', '✅');
                 } else {
-                    showAlert('Berhasil', 'Semua daftar nilai dan penyimpanan rekap telah dihapus.', '✅');
+                    showAlert('Berhasil', 'Semua tugas dan nilai telah direset. Tabel sekarang kosong.', '✅');
                 }
             } catch (error) {
                 hideLoader();
