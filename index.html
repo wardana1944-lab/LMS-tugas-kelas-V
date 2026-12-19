@@ -3731,6 +3731,7 @@
         const rekapSiswaLoadedSet = new Set();   // sudah dimuat dari server
         const rekapSiswaCacheSet = new Set();    // sementara dari cache perangkat
         const rekapSiswaRequests = new Map();
+        let rekapCacheGuruDipakai = false;
         function rekapSiswaSiap(nama) {
             const k = String(nama || '').trim().toLowerCase();
             return rekapLoaded || rekapSiswaLoadedSet.has(k) || rekapSiswaCacheSet.has(k);
@@ -3767,7 +3768,7 @@
         function pakaiCacheGuru() {
             if (rekapLoaded || (rekapGlobal && rekapGlobal.length)) return;
             const arr = bacaCacheRekap('all');
-            if (arr) rekapGlobal = arr;
+            if (arr && arr.length) { rekapGlobal = arr; rekapCacheGuruDipakai = true; }
         }
         function pakaiCacheSiswa(nama) {
             const k = String(nama || '').trim().toLowerCase();
@@ -4112,6 +4113,7 @@
             rekapSiswaLoadedSet.clear();
             rekapSiswaCacheSet.clear();
             rekapSiswaRequests.clear();
+            rekapCacheGuruDipakai = false;
             dataTugasSources = { meta: {}, multi: {}, active: {}, tugas: {}, data: {} };
             teacherArchivesLoaded = false;
             teacherArchivesPromise = null;
@@ -4221,8 +4223,12 @@
             activeFirebaseRefs.loadRekap = () => {
                 if (rekapLoaded) return Promise.resolve();
                 if (rekapLoadPromise) return rekapLoadPromise;
-                const rekapRef = getRef('rekap_v2');
-                rekapLoadPromise = rekapRef.once('value')
+                // Node kecil "rekap_ringkas" (nama, materi, nilai saja) dipakai bila sudah dibuat lewat tombol
+                // "RINGANKAN DATA LAMA". Jika belum, tetap membaca rekap_v2 seperti biasa.
+                rekapLoadPromise = getRef('rekap_ringkas_siap').once('value')
+                    .then(siapSnap => siapSnap.val() === true
+                        ? getRef('rekap_ringkas').once('value')
+                        : getRef('rekap_v2').once('value'))
                     .then(mergeRekap)
                     .catch(err => {
                         console.error('Gagal memuat rekap tugas:', err);
@@ -5907,33 +5913,37 @@
             }).sort((a, b) => b.dateText.localeCompare(a.dateText));
         }
 
-        // Memindahkan PDF base64 lama dari rekap_v2 ke rekap_files agar rekap_v2 kecil & cepat dimuat.
+        // Sekali jalan (aman diulang): memindahkan PDF base64 lama dari rekap_v2 ke rekap_files
+        // dan membuat node kecil rekap_ringkas agar rekap & progres cepat dimuat.
         async function migrasiPdfRekapLama() {
-            if (!confirm('Pindahkan file PDF lama keluar dari data nilai agar rekap lebih cepat dibuka?\nNilai & PDF tidak dihapus. Proses ini sekali jalan dan bisa memakan waktu beberapa saat.')) return;
-            showLoader('Meringankan data nilai lama...');
+            if (!confirm('Ringankan data nilai agar Rekap & Progres cepat dibuka?\n\nNilai dan PDF TIDAK dihapus. Proses ini mengunduh data nilai satu kali sehingga bisa memakan waktu beberapa saat. Jangan tutup halaman sampai selesai.')) return;
+            showLoader('Meringankan data nilai...');
             try {
                 const snap = await dbRef('rekap_v2').once('value');
                 const val = snap.val() || {};
-                const updates = {};
-                let jumlah = 0;
+                const ringkas = {};
+                const filePindah = {};
                 Object.keys(val).forEach(k => {
-                    const item = val[k];
-                    if (item && typeof item.file === 'string' && item.file.length > 0) {
-                        updates[`${BASE_PATH}/rekap_files/${k}`] = item.file;
-                        updates[`${BASE_PATH}/rekap_v2/${k}/file`] = null;
-                        jumlah++;
-                    }
+                    const item = val[k] || {};
+                    ringkas[k] = { nama: item.nama || '', materi: item.materi || '', nilai: item.nilai ?? null, slot: item.slot || '' };
+                    if (item.pdfStoragePath) ringkas[k].pdfStoragePath = item.pdfStoragePath;
+                    if (item.pdfUrl) ringkas[k].pdfUrl = item.pdfUrl;
+                    if (typeof item.file === 'string' && item.file.length > 0) filePindah[k] = item.file;
                 });
-                if (!jumlah) { hideLoader(); return showAlert('Sudah Ringan', 'Tidak ada PDF lama di dalam data nilai.', '✅'); }
-                const keys = Object.keys(updates);
-                for (let i = 0; i < keys.length; i += 20) {
-                    const chunk = {};
-                    keys.slice(i, i + 20).forEach(k => chunk[k] = updates[k]);
-                    await db.ref().update(chunk);
+                // 1) PDF lama dipindah dulu (satu per satu, aman untuk data besar)
+                const kunciFile = Object.keys(filePindah);
+                for (let i = 0; i < kunciFile.length; i++) {
+                    const k = kunciFile[i];
+                    await db.ref(`${BASE_PATH}/rekap_files/${k}`).set(filePindah[k]);
+                    await db.ref(`${BASE_PATH}/rekap_v2/${k}/file`).remove();
                 }
+                // 2) Node ringkasan dibuat, lalu ditandai siap
+                await db.ref(`${BASE_PATH}/rekap_ringkas`).set(Object.keys(ringkas).length ? ringkas : null);
+                await db.ref(`${BASE_PATH}/rekap_ringkas_siap`).set(true);
+                hapusCacheRekap();
                 rekapLoaded = false; rekapLoadPromise = null;
                 hideLoader();
-                showAlert('Selesai', `${jumlah} file PDF lama dipindahkan. Muat ulang halaman agar terasa lebih cepat.`, '✅');
+                showAlert('Selesai', `${Object.keys(ringkas).length} data nilai diringkas, ${kunciFile.length} PDF lama dipindahkan. Muat ulang halaman.`, '✅');
             } catch (e) {
                 console.error(e); hideLoader();
                 showAlert('Gagal', 'Proses gagal: ' + e.message, '❌');
@@ -5975,6 +5985,8 @@
             body.innerHTML = SISWA.length ? SISWA.map((s, index) => {
                 const cells = tasks.map(task => {
                     const report = reportByStudentAndTask.get(`${String(s.n).trim().toLowerCase()}|${task.key}`);
+                    const dataSiap = rekapLoaded || rekapCacheGuruDipakai || rekapTugasCache.has(task.key);
+                    if (!report && !dataSiap) return `<td style="text-align:center;padding:13px 10px;border-left:1px solid rgba(0,240,255,.08);color:var(--ef-text-light);opacity:.45;font-weight:800;">memuat…</td>`;
                     return `<td style="text-align:center;padding:13px 10px;border-left:1px solid rgba(0,240,255,.08);color:${report ? 'var(--ef-neon-yellow)' : 'var(--ef-magenta)'};font-weight:900;">${report ? (report.nilai ?? '-') : 'BELUM'}</td>`;
                 }).join('');
                 return `<tr><td style="position:sticky;left:0;z-index:2;text-align:center;padding:13px 10px;background:#0d172b;border-bottom:1px solid rgba(0,240,255,.08);">${index + 1}</td><td style="position:sticky;left:55px;z-index:2;text-align:left;padding:13px 10px;background:#0d172b;border-bottom:1px solid rgba(0,240,255,.08);font-weight:800;">${s.n}</td>${cells}<td style="text-align:center;border-left:1px solid rgba(0,240,255,.08);border-bottom:1px solid rgba(0,240,255,.08);color:var(--ef-text-light);">—</td></tr>`;
@@ -6028,7 +6040,7 @@
                 updates[`${BASE_PATH}/tugas_meta/${slot}`] = null;
             }
             dbRef('rekap_v2').orderByChild('materi').equalTo(judul).once('value').then(snap => {
-                snap.forEach(child => { updates[`${BASE_PATH}/rekap_v2/${child.key}`] = null; updates[`${BASE_PATH}/rekap_files/${child.key}`] = null; });
+                snap.forEach(child => { updates[`${BASE_PATH}/rekap_v2/${child.key}`] = null; updates[`${BASE_PATH}/rekap_ringkas/${child.key}`] = null; updates[`${BASE_PATH}/rekap_files/${child.key}`] = null; });
                 return db.ref().update(updates);
             }).then(() => {
                 rekapGlobal = rekapGlobal.filter(r => String(r.materi || '').trim().toLowerCase() !== judul.trim().toLowerCase());
@@ -6048,6 +6060,7 @@
             updates[`${BASE_PATH}/tugas_multi`] = null;
             updates[`${BASE_PATH}/tugas_meta`] = null;
             updates[`${BASE_PATH}/rekap_v2`] = null;
+            updates[`${BASE_PATH}/rekap_ringkas`] = null;
             updates[`${BASE_PATH}/rekap_files`] = null;
             db.ref().update(updates).then(() => {
                 dataTugas = {};
@@ -6074,7 +6087,7 @@
             try {
                 const basePath = BASE_PATH || getCanonicalBasePath();
                 const updates = {};
-                [`${basePath}/rekap_v2`, `${basePath}/rekap_files`, `${basePath}/rekapitulasi`, `${basePath}/rekap`].forEach(path => {
+                [`${basePath}/rekap_v2`, `${basePath}/rekap_ringkas`, `${basePath}/rekap_files`, `${basePath}/rekapitulasi`, `${basePath}/rekap`].forEach(path => {
                     updates[path] = null;
                 });
                 await db.ref().update(updates);
@@ -6760,6 +6773,9 @@
                 return showAlert("Sudah Dikerjakan", "Tugas ini sudah pernah dikirim. Hubungi guru jika perlu mengulang.", "🔒");
             }
             submissionSaved = true;
+            const ringkasRef = dbRef('rekap_ringkas').child(submissionKey);
+            try { await ringkasRef.set({ nama: report.nama, materi: report.materi, nilai: report.nilai, slot: report.slot, pdfStoragePath: pdfPath }); }
+            catch (e) { console.warn('Ringkasan nilai gagal ditulis:', e); }
             let savedPdfUrl = '';
             try {
                 if (storage) {
@@ -6774,6 +6790,7 @@
                     const pdfUrl = await snapshot.ref.getDownloadURL();
                     savedPdfUrl = pdfUrl;
                     await reportRef.update({ pdfUrl });
+                    try { await ringkasRef.update({ pdfUrl }); } catch (e) {}
                 }
             } catch (storageError) {
                 console.warn('Firebase Storage PDF tidak tersedia; PDF tidak disimpan ke RTDB agar jatah tetap ringan.', storageError);
@@ -7294,6 +7311,7 @@
                 dbRef('rekap_v2').orderByChild('materi').equalTo(filter).once('value').then(snap => {
                     snap.forEach(childSnap => {
                         updates[`${BASE_PATH}/rekap_v2/${childSnap.key}`] = null;
+                        updates[`${BASE_PATH}/rekap_ringkas/${childSnap.key}`] = null;
                         updates[`${BASE_PATH}/rekap_files/${childSnap.key}`] = null;
                         updates[`${BASE_PATH}/rekapitulasi/${childSnap.key}`] = null;
                         updates[`${BASE_PATH}/rekap/${childSnap.key}`] = null;
@@ -7336,6 +7354,7 @@
                 const updates = {};
                 const basePath = BASE_PATH || getCanonicalBasePath();
                 updates[`${basePath}/rekap_v2/${key}`] = null;
+                updates[`${basePath}/rekap_ringkas/${key}`] = null;
                 updates[`${basePath}/rekap_files/${key}`] = null;
                 updates[`${basePath}/rekapitulasi/${key}`] = null;
                 updates[`${basePath}/rekap/${key}`] = null;
