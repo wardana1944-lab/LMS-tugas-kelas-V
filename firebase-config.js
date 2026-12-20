@@ -5,9 +5,9 @@
    (data hanya tersimpan di browser ini).
    ============================================================ */
 window.FIREBASE_CONFIG = {
-  apiKey:      "AIzaSyCjeE7jFwZZX1b_02gSWhc7nTHg_rHhDb0",
-  authDomain:  "new-ruang-belajar.firebaseapp.com",
-  databaseURL: "https://new-ruang-belajar-default-rtdb.asia-southeast1.firebasedatabase.ap",
-  projectId:   "new-ruang-belajar",
-  appId:       "1:551545732286:web:4849bbd604d607e3daf2ef"
+  apiKey:      "ISI_API_KEY",
+  authDomain:  "ISI_PROJECT_ID.firebaseapp.com",
+  databaseURL: "https://ISI_PROJECT_ID-default-rtdb.asia-southeast1.firebasedatabase.app",
+  projectId:   "ISI_PROJECT_ID",
+  appId:       "ISI_APP_ID"
 };
